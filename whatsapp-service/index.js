@@ -49,14 +49,17 @@ async function createSocket() {
 }
 
 // ─── Enviar mensaje (connect → send → disconnect) ─────────────────────────────
-async function sendWhatsAppMessage(phone, message) {
+async function sendWhatsAppMessageOnce(phone, message) {
     const s = await createSocket();
+    let sent = false;
 
     try {
         // Esperar que el socket quede 'open'
         await new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
-                reject(new Error('Timeout esperando conexión con WhatsApp.'));
+                const err = new Error('Timeout esperando conexión con WhatsApp.');
+                err.retryable = true;
+                reject(err);
             }, 30_000);
 
             s.ev.on('connection.update', ({ connection, lastDisconnect }) => {
@@ -73,7 +76,9 @@ async function sendWhatsAppMessage(phone, message) {
                         try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (_) {}
                         reject(new Error('REQUERIDA_VINCULACION'));
                     } else {
-                        reject(new Error(`Conexión cerrada. StatusCode=${statusCode}`));
+                        const err = new Error(`Conexión cerrada. StatusCode=${statusCode}`);
+                        err.retryable = true;
+                        reject(err);
                     }
                 }
             });
@@ -107,15 +112,33 @@ async function sendWhatsAppMessage(phone, message) {
         // Enviar
         console.log(`[Baileys] [${new Date().toISOString()}] Enviando mensaje a ${jid}...`);
         const sendResponse = await s.sendMessage(jid, { text: message });
+        sent = true;
         const messageId    = sendResponse?.key?.id;
         console.log(`[Baileys] [${new Date().toISOString()}] ✅ Enviado. messageId=${messageId}`);
 
         return messageId;
 
     } finally {
-        // Pausa breve para permitir que WhatsApp sincronice las claves con el teléfono emisor
-        await new Promise(r => setTimeout(r, 3500));
+        if (sent) {
+            // Pausa breve para permitir que WhatsApp sincronice las claves con el teléfono emisor
+            await new Promise(r => setTimeout(r, 3500));
+        }
         try { s.ws?.close(); } catch (_) {}
+    }
+}
+
+async function sendWhatsAppMessage(phone, message, maxAttempts = 3) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            return await sendWhatsAppMessageOnce(phone, message);
+        } catch (err) {
+            if (!err.retryable || attempt === maxAttempts) {
+                throw err;
+            }
+            const delayMs = attempt * 2000;
+            console.warn(`[Baileys] Intento ${attempt}/${maxAttempts} falló (${err.message}). Reintentando en ${delayMs}ms...`);
+            await new Promise(r => setTimeout(r, delayMs));
+        }
     }
 }
 
